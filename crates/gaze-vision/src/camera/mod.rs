@@ -215,6 +215,7 @@ pub struct Camera {
     stream_error: Option<String>,
     fps: Mutex<Option<f64>>,
     v4l2_retry: Option<V4l2Retry>,
+    bridge_proc: Option<std::process::Child>,
 }
 
 fn stop_pipeline(pipeline: &gstreamer::Pipeline) {
@@ -239,8 +240,115 @@ fn stop_pipeline(pipeline: &gstreamer::Pipeline) {
     }
 }
 
+/// The Surface Pro 5 IR sensor has no node GStreamer can open by itself: `ipu3-imgu` exposes
+/// only packed 10-bit `ip3y` frames, so a userspace bridge unpacks them, rotates the portrait
+/// sensor upright, drives the IR LED over i2c, and writes YUY2 into a v4l2loopback node. Gaze
+/// owns that bridge's lifetime, so it runs only while IR capture does.
+const SURFACE_IR_NODE: &str = "/dev/video42";
+const SURFACE_IR_BRIDGE: &str = "/usr/local/bin/ir_bridge";
+/// Written by the bridge once it streams; removed again when it exits.
+const SURFACE_IR_READY: &str = "/run/surface_ir_bridge_ready";
+/// The geometry the bridge publishes: the sensor is mounted rotated, so upright is tall.
+const SURFACE_IR_FRAME_SIZE: (u32, u32) = (480, 640);
+const SURFACE_IR_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+const BRIDGE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
+const BRIDGE_EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+/// The IPU3 imgu both the color and the IR sensor stream through cannot be opened twice.
+const IMGU_RUNTIME_STATUS: &str = "/sys/bus/pci/devices/0000:00:05.0/power/runtime_status";
+
+/// A GStreamer source element names the node it opens in its `device=` property, so a path that
+/// only appears in some other property is not the Surface IR node.
+fn source_node(src_element: &str) -> Option<&str> {
+    src_element
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("device="))
+}
+
+fn is_surface_ir_source(src_element: &str) -> bool {
+    source_node(src_element) == Some(SURFACE_IR_NODE)
+}
+
+fn bridge_is_running() -> bool {
+    let bridge = std::path::Path::new(SURFACE_IR_BRIDGE);
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|pid| pid.chars().all(|c| c.is_ascii_digit()))
+        })
+        .any(|entry| std::fs::read_link(entry.path().join("exe")).is_ok_and(|exe| exe == bridge))
+}
+
+fn stop_bridge(mut proc: std::process::Child) {
+    let pid = proc.id() as libc::pid_t;
+    // SAFETY: `pid` is the bridge this camera spawned and has not reaped yet, so the signal
+    // cannot reach an unrelated process.
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let start = std::time::Instant::now();
+    let mut exited = false;
+    while start.elapsed() < BRIDGE_EXIT_TIMEOUT {
+        if let Ok(Some(_)) = proc.try_wait() {
+            exited = true;
+            break;
+        }
+        std::thread::sleep(BRIDGE_POLL_INTERVAL);
+    }
+    if !exited {
+        let _ = proc.kill();
+        let _ = proc.wait();
+    }
+}
+
+/// Start the bridge and wait until it publishes a frame. `None` means a bridge is already
+/// streaming, started by another capture; the caller then reads the loopback without owning it.
+fn start_surface_ir_bridge() -> anyhow::Result<Option<std::process::Child>> {
+    if std::fs::read_to_string(IMGU_RUNTIME_STATUS).is_ok_and(|state| state.trim() == "active") {
+        warn!("The IPU3 imgu is busy with the color camera; IR capture would conflict");
+        anyhow::bail!("Camera is currently in use by another application");
+    }
+    let ready = std::path::Path::new(SURFACE_IR_READY);
+    if bridge_is_running() {
+        info!("Surface IR bridge is already streaming; sharing its loopback node");
+        return Ok(None);
+    }
+    // A bridge killed outright leaves its flag behind; without this the wait below succeeds at
+    // once against a loopback nobody is feeding.
+    let _ = std::fs::remove_file(ready);
+    info!("Starting the on-demand Surface IR bridge");
+    let mut child = std::process::Command::new(SURFACE_IR_BRIDGE)
+        .spawn()
+        .map_err(|err| {
+            anyhow::anyhow!("Cannot start the IR camera bridge {SURFACE_IR_BRIDGE}: {err}")
+        })?;
+    let start = std::time::Instant::now();
+    while start.elapsed() < SURFACE_IR_READY_TIMEOUT {
+        if ready.exists() {
+            return Ok(Some(child));
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            warn!("ir_bridge exited early with status {status}");
+            anyhow::bail!("The IR camera bridge failed before streaming ({status})");
+        }
+        std::thread::sleep(BRIDGE_POLL_INTERVAL);
+    }
+    stop_bridge(child);
+    let _ = std::fs::remove_file(ready);
+    warn!(
+        "ir_bridge produced no frame within {}ms",
+        SURFACE_IR_READY_TIMEOUT.as_millis()
+    );
+    anyhow::bail!("Timeout waiting for the IR camera's first frame");
+}
+
 impl Drop for Camera {
     fn drop(&mut self) {
+        let bridge = self.bridge_proc.take();
         let pipeline = self.pipeline.clone();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
@@ -252,6 +360,9 @@ impl Drop for Camera {
         if let Err(err) = spawned {
             warn!("Could not spawn camera stop thread ({err}); stopping inline");
             stop_pipeline(&self.pipeline);
+            if let Some(proc) = bridge {
+                stop_bridge(proc);
+            }
             return;
         }
 
@@ -264,6 +375,10 @@ impl Drop for Camera {
             );
             // The stuck pipeline still uses this socket, and pw_core is cached by fd number.
             std::mem::forget(self._pipewire.take());
+        }
+
+        if let Some(proc) = bridge {
+            stop_bridge(proc);
         }
     }
 }
@@ -690,6 +805,12 @@ impl Camera {
         pipewire: Option<PipeWireSession>,
         frame_size: Option<(u32, u32)>,
     ) -> anyhow::Result<Self> {
+        let bridge_proc = if is_surface_ir_source(src_element) {
+            start_surface_ir_bridge()?
+        } else {
+            None
+        };
+
         let pipeline_str = camera_pipeline(src_element, force_ir_yuy2, frame_size);
         info!("Attempting to open GStreamer camera: {}", pipeline_str);
 
@@ -720,7 +841,14 @@ impl Camera {
             appsink.set_sync(false);
         }
 
-        Self::start_pipeline(&pipeline, camera_source)?;
+        if let Err(err) = Self::start_pipeline(&pipeline, camera_source) {
+            let _ = pipeline.set_state(gstreamer::State::Null);
+            let _ = pipeline.state(Some(gstreamer::ClockTime::from_seconds(1)));
+            if let Some(proc) = bridge_proc {
+                stop_bridge(proc);
+            }
+            return Err(err);
+        }
 
         Ok(Self {
             pipeline,
@@ -729,6 +857,7 @@ impl Camera {
             stream_error: None,
             fps: Mutex::new(None),
             v4l2_retry: None,
+            bridge_proc,
         })
     }
 
@@ -904,7 +1033,14 @@ fn camera_pipeline(
     force_ir_yuy2: bool,
     frame_size: Option<(u32, u32)>,
 ) -> String {
-    if force_ir_yuy2 {
+    if is_surface_ir_source(src_element) {
+        // The bridge publishes one fixed geometry; a configured size that disagrees fails
+        // negotiation and the caller's frame-size fallback retries at this default.
+        let (width, height) = frame_size.unwrap_or(SURFACE_IR_FRAME_SIZE);
+        format!(
+            "{src_element} ! video/x-raw,format=YUY2,width={width},height={height},pixel-aspect-ratio=1/1 ! videoconvert ! videoscale ! appsink name=gaze_sink"
+        )
+    } else if force_ir_yuy2 {
         // Dell/Realtek single-node RGB/IR modules silently stay in RGB mode unless the
         // stream is negotiated as uncompressed YUY2 at this exact resolution.
         let (width, height) = frame_size.unwrap_or((REALTEK_IR_YUY2_WIDTH, REALTEK_IR_YUY2_HEIGHT));
@@ -1255,6 +1391,24 @@ mod tests {
 
         let rgb_pipeline = camera_pipeline("v4l2src device=/dev/video0", false, None);
         assert!(rgb_pipeline.contains("image/jpeg"));
+    }
+
+    #[test]
+    fn surface_ir_pipeline_pins_the_bridge_geometry_even_without_a_configured_size() {
+        let pipeline = camera_pipeline("v4l2src device=/dev/video42", false, None);
+        assert!(pipeline.contains("video/x-raw,format=YUY2,width=480,height=640"));
+        assert!(!pipeline.contains("image/jpeg"));
+
+        let configured = camera_pipeline("v4l2src device=/dev/video42", false, Some((320, 240)));
+        assert!(configured.contains("width=320,height=240"));
+    }
+
+    #[test]
+    fn the_surface_ir_node_is_recognized_by_its_device_property_only() {
+        assert!(is_surface_ir_source("v4l2src device=/dev/video42"));
+        assert!(!is_surface_ir_source("v4l2src device=/dev/video4"));
+        assert!(!is_surface_ir_source("v4l2src device=/dev/video142"));
+        assert!(!is_surface_ir_source("videotestsrc name=/dev/video42"));
     }
 
     #[test]
