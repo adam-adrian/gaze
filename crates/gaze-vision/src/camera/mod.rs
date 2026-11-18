@@ -305,6 +305,29 @@ fn stop_bridge(mut proc: std::process::Child) {
     }
 }
 
+/// Owns the Surface IR bridge while an open attempt is in flight, so a failure before the
+/// `Camera` exists still stops the bridge instead of leaving it streaming.
+struct BridgeGuard(Option<std::process::Child>);
+
+impl BridgeGuard {
+    fn new(proc: Option<std::process::Child>) -> Self {
+        Self(proc)
+    }
+
+    /// Hand the bridge to the `Camera`, which stops it on drop.
+    fn disarm(mut self) -> Option<std::process::Child> {
+        self.0.take()
+    }
+}
+
+impl Drop for BridgeGuard {
+    fn drop(&mut self) {
+        if let Some(proc) = self.0.take() {
+            stop_bridge(proc);
+        }
+    }
+}
+
 /// Start the bridge and wait until it publishes a frame. `None` means a bridge is already
 /// streaming, started by another capture; the caller then reads the loopback without owning it.
 fn start_surface_ir_bridge() -> anyhow::Result<Option<std::process::Child>> {
@@ -593,16 +616,45 @@ impl Camera {
             };
             return Self::open_libcamera_fallback(camera_source, want_color, None, err);
         };
+        // The Surface IR sensor only reaches userspace through the loopback its bridge feeds, and
+        // that bridge publishes the source marker `check_trusted_node` verifies, so it has to run
+        // before the trust check. Ownership moves into the pipeline open below.
+        let mut surface_bridge = if !want_color && node == SURFACE_IR_NODE {
+            match start_surface_ir_bridge() {
+                Ok(proc) => proc,
+                Err(err) => {
+                    return Self::open_libcamera_fallback(
+                        camera_source,
+                        want_color,
+                        Some(&node),
+                        err,
+                    );
+                }
+            }
+        } else {
+            None
+        };
         if let Err(err) = check_trusted_node(&node, bridge, opt_in) {
             // libcamera only enumerates media-controller devices, so it can reach a real MIPI
             // sensor (IPU6 behind v4l2-relayd) but never a loopback node.
+            if let Some(proc) = surface_bridge.take() {
+                stop_bridge(proc);
+            }
             return Self::open_libcamera_fallback(camera_source, want_color, None, err);
         }
         let force_ir_yuy2 = node_requires_forced_ir_yuy2(&node, want_color);
         let src_element = format!("v4l2src device={node}");
         Self::open_with_frame_size_fallback(camera_source, frame_size, |size| {
+            let mut bridge = surface_bridge.take();
             retry_while_busy(&node, PRIVILEGED_BUSY_RETRY_DELAY, || {
-                Self::open_source_element(&src_element, camera_source, force_ir_yuy2, None, size)
+                Self::open_source_element(
+                    &src_element,
+                    camera_source,
+                    force_ir_yuy2,
+                    None,
+                    size,
+                    bridge.take(),
+                )
             })
         })
         .or_else(|err| Self::open_libcamera_fallback(camera_source, want_color, Some(&node), err))
@@ -625,7 +677,7 @@ impl Camera {
                         )
                     })?;
                     let src_element = libcamera_source_element(&name);
-                    Self::open_source_element(&src_element, camera_source, false, None, size)
+                    Self::open_source_element(&src_element, camera_source, false, None, size, None)
                 },
             )
         })
@@ -653,7 +705,7 @@ impl Camera {
         warn!(
             "Privileged V4L2 capture of {camera_source:?} failed ({err:#}); trying {src_element}"
         );
-        Self::open_source_element(&src_element, camera_source, false, None, None).map_err(
+        Self::open_source_element(&src_element, camera_source, false, None, None, None).map_err(
             |libcamera_err| {
                 let libcamera_err = format!("{libcamera_err:#}");
                 let hint = libcamera_negotiation_hint(&libcamera_err).unwrap_or_default();
@@ -716,7 +768,7 @@ impl Camera {
                 Some(session) => bind_pipewire_fd(&src_element, session.raw_fd()),
                 None => src_element.clone(),
             };
-            Self::open_source_element(&bound, camera_source, force_ir_yuy2, session, size)
+            Self::open_source_element(&bound, camera_source, force_ir_yuy2, session, size, None)
         };
 
         let fallback = v4l2_fallback_for(&src_element);
@@ -754,6 +806,7 @@ impl Camera {
                         force_ir_yuy2,
                         None,
                         size,
+                        None,
                     )
                 })
             }
@@ -804,12 +857,16 @@ impl Camera {
         force_ir_yuy2: bool,
         pipewire: Option<PipeWireSession>,
         frame_size: Option<(u32, u32)>,
+        bridge: Option<std::process::Child>,
     ) -> anyhow::Result<Self> {
-        let bridge_proc = if is_surface_ir_source(src_element) {
-            start_surface_ir_bridge()?
+        let bridge = BridgeGuard::new(if is_surface_ir_source(src_element) {
+            match bridge {
+                Some(proc) => Some(proc),
+                None => start_surface_ir_bridge()?,
+            }
         } else {
             None
-        };
+        });
 
         let pipeline_str = camera_pipeline(src_element, force_ir_yuy2, frame_size);
         info!("Attempting to open GStreamer camera: {}", pipeline_str);
@@ -844,9 +901,6 @@ impl Camera {
         if let Err(err) = Self::start_pipeline(&pipeline, camera_source) {
             let _ = pipeline.set_state(gstreamer::State::Null);
             let _ = pipeline.state(Some(gstreamer::ClockTime::from_seconds(1)));
-            if let Some(proc) = bridge_proc {
-                stop_bridge(proc);
-            }
             return Err(err);
         }
 
@@ -857,7 +911,7 @@ impl Camera {
             stream_error: None,
             fps: Mutex::new(None),
             v4l2_retry: None,
-            bridge_proc,
+            bridge_proc: bridge.disarm(),
         })
     }
 
@@ -973,6 +1027,7 @@ impl Camera {
                 force_ir_yuy2,
                 None,
                 size,
+                None,
             )
         }) {
             Ok(camera) => {
