@@ -360,6 +360,7 @@ pub struct FaceChecker {
     pub dark_luma_threshold: u8,
     pub rgb_luma_history: std::collections::VecDeque<u8>,
     last_rgb_face_luma: Option<RgbFaceLuma>,
+    last_ir_face_luma: Option<u8>,
     pub spectrum: Spectrum,
     pub check_centering_and_proximity: bool,
     pub min_face_size_ratio: f32,
@@ -382,6 +383,7 @@ impl FaceChecker {
             dark_luma_threshold: config.cameras.dark_luma_threshold,
             rgb_luma_history: std::collections::VecDeque::new(),
             last_rgb_face_luma: None,
+            last_ir_face_luma: None,
             spectrum,
             check_centering_and_proximity,
             min_face_size_ratio: config.enrollment.effective_min_face_size_ratio(),
@@ -497,6 +499,7 @@ impl FaceChecker {
         frame: &Mat,
     ) -> anyhow::Result<(CaptureStatus, Option<CaptureResult>)> {
         self.last_rgb_face_luma = None;
+        self.last_ir_face_luma = None;
 
         if let Some(status) = Self::dark_gate(self.spectrum, self.dark_luma_threshold, frame) {
             tracing::debug!(
@@ -532,6 +535,10 @@ impl FaceChecker {
         let y1 = face[1];
         let x2 = face[2];
         let y2 = face[3];
+
+        if self.spectrum == Spectrum::Ir {
+            self.last_ir_face_luma = ir_face_luminance(frame, (x1, y1, x2, y2));
+        }
 
         let (yaw, pitch) = kps
             .as_ref()
@@ -617,6 +624,95 @@ impl FaceChecker {
     pub fn rgb_face_luma(&self) -> Option<RgbFaceLuma> {
         self.last_rgb_face_luma
     }
+
+    pub fn ir_face_luma(&self) -> Option<u8> {
+        self.last_ir_face_luma
+    }
+}
+
+/// Measures the 90th-percentile grayscale luminance of the detector's face box on `frame`.
+/// Detector boxes are in square-padded coordinates, so the padding offset is removed first.
+/// Only the existing frame rows are read; this never copies or clones the ROI.
+fn ir_face_luminance(frame: &Mat, bbox: (f32, f32, f32, f32)) -> Option<u8> {
+    const MIN_DIM: i32 = 2;
+    let (x1, y1, x2, y2) = bbox;
+    if ![x1, y1, x2, y2].iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    let frame_w = frame.cols();
+    let frame_h = frame.rows();
+    if frame_w <= 0 || frame_h <= 0 {
+        return None;
+    }
+    let w = frame_w as f32;
+    let h = frame_h as f32;
+    let max_dim = w.max(h);
+    let left = ((max_dim - w) / 2.0).floor();
+    let top = ((max_dim - h) / 2.0).floor();
+    let (x1, y1, x2, y2) = (x1 - left, y1 - top, x2 - left, y2 - top);
+    if x2 <= 0.0 || y2 <= 0.0 || x1 >= w || y1 >= h {
+        return None;
+    }
+    let xi1 = (x1.max(0.0).min(w)) as i32;
+    let yi1 = (y1.max(0.0).min(h)) as i32;
+    let xi2 = (x2.max(0.0).min(w)) as i32;
+    let yi2 = (y2.max(0.0).min(h)) as i32;
+    if xi2 <= xi1 || yi2 <= yi1 || xi2 - xi1 < MIN_DIM || yi2 - yi1 < MIN_DIM {
+        return None;
+    }
+
+    let channels = frame.channels();
+    if !matches!(channels, 1 | 3 | 4) {
+        return None;
+    }
+    let mut histogram = [0u32; 256];
+    let mut count = 0usize;
+    for y in yi1..yi2 {
+        match channels {
+            1 => {
+                let row = frame.at_row::<u8>(y).ok()?;
+                for &value in &row[xi1 as usize..xi2 as usize] {
+                    histogram[value as usize] += 1;
+                    count += 1;
+                }
+            }
+            3 => {
+                let row = frame.at_row::<opencv::core::VecN<u8, 3>>(y).ok()?;
+                for pixel in &row[xi1 as usize..xi2 as usize] {
+                    let b = pixel[0] as u32;
+                    let g = pixel[1] as u32;
+                    let r = pixel[2] as u32;
+                    let luma = ((77 * r + 150 * g + 29 * b) >> 8) as usize;
+                    histogram[luma] += 1;
+                    count += 1;
+                }
+            }
+            4 => {
+                let row = frame.at_row::<opencv::core::VecN<u8, 4>>(y).ok()?;
+                for pixel in &row[xi1 as usize..xi2 as usize] {
+                    let b = pixel[0] as u32;
+                    let g = pixel[1] as u32;
+                    let r = pixel[2] as u32;
+                    let luma = ((77 * r + 150 * g + 29 * b) >> 8) as usize;
+                    histogram[luma] += 1;
+                    count += 1;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let target = (count * 9).div_ceil(10).max(1);
+    let mut cumulative = 0usize;
+    for (value, &samples) in histogram.iter().enumerate() {
+        cumulative += samples as usize;
+        if cumulative >= target {
+            return Some(value as u8);
+        }
+    }
+    None
 }
 
 fn frame_is_too_dark(frame: &Mat, threshold: u8) -> bool {
@@ -692,6 +788,87 @@ mod tests {
 
         assert!(frame_mean_luma(&frame).unwrap() < 51);
         assert!(frame_mean_luma(&frame).unwrap() >= 50);
+    }
+
+    #[test]
+    fn ir_face_luminance_excludes_outside_glare_and_ignores_the_top_decile_inside() {
+        let mut frame = Mat::new_rows_cols_with_default(
+            20,
+            20,
+            core::CV_8UC3,
+            Scalar::new(40.0, 40.0, 40.0, 0.0),
+        )
+        .unwrap();
+        {
+            let mut glare = Mat::roi_mut(&mut frame, core::Rect::new(0, 0, 4, 20)).unwrap();
+            glare.set_to_def(&Scalar::all(255.0)).unwrap();
+        }
+        assert_eq!(ir_face_luminance(&frame, (5.0, 5.0, 15.0, 15.0)), Some(40));
+
+        // Ten percent of the face box at 255 still leaves the 90th percentile at 40.
+        {
+            let mut glare = Mat::roi_mut(&mut frame, core::Rect::new(5, 5, 10, 1)).unwrap();
+            glare.set_to_def(&Scalar::all(255.0)).unwrap();
+        }
+        assert_eq!(ir_face_luminance(&frame, (5.0, 5.0, 15.0, 15.0)), Some(40));
+    }
+
+    #[test]
+    fn ir_face_luminance_removes_landscape_and_portrait_square_padding() {
+        let mut landscape = Mat::new_rows_cols_with_default(
+            4,
+            6,
+            core::CV_8UC3,
+            Scalar::new(20.0, 20.0, 20.0, 0.0),
+        )
+        .unwrap();
+        {
+            let mut face = Mat::roi_mut(&mut landscape, core::Rect::new(2, 1, 2, 2)).unwrap();
+            face.set_to_def(&Scalar::all(180.0)).unwrap();
+        }
+        // Square padding adds one row above the 6x4 frame: detector y 2..4 is frame y 1..3.
+        assert_eq!(
+            ir_face_luminance(&landscape, (2.0, 2.0, 4.0, 4.0)),
+            Some(180)
+        );
+
+        let mut portrait = Mat::new_rows_cols_with_default(
+            6,
+            4,
+            core::CV_8UC3,
+            Scalar::new(20.0, 20.0, 20.0, 0.0),
+        )
+        .unwrap();
+        {
+            let mut face = Mat::roi_mut(&mut portrait, core::Rect::new(1, 2, 2, 2)).unwrap();
+            face.set_to_def(&Scalar::all(180.0)).unwrap();
+        }
+        // Square padding adds one column left of the 4x6 frame: detector x 2..4 is frame x 1..3.
+        assert_eq!(
+            ir_face_luminance(&portrait, (2.0, 2.0, 4.0, 4.0)),
+            Some(180)
+        );
+    }
+
+    #[test]
+    fn ir_face_luminance_clamps_clipped_rois_and_rejects_tiny_or_invalid_ones() {
+        let frame =
+            Mat::new_rows_cols_with_default(10, 10, core::CV_8UC1, Scalar::all(77.0)).unwrap();
+        assert_eq!(ir_face_luminance(&frame, (-4.0, 2.0, 4.0, 8.0)), Some(77));
+        for invalid in [
+            (f32::NAN, 0.0, 5.0, 5.0),
+            (0.0, f32::INFINITY, 5.0, 5.0),
+            (5.0, 0.0, 5.0, 5.0),
+            (8.0, 8.0, 4.0, 4.0),
+            (20.0, 20.0, 30.0, 30.0),
+            (2.0, 2.0, 3.0, 3.0),
+        ] {
+            assert_eq!(ir_face_luminance(&frame, invalid), None, "{invalid:?}");
+        }
+        assert_eq!(
+            ir_face_luminance(&Mat::default(), (0.0, 0.0, 4.0, 4.0)),
+            None
+        );
     }
 
     #[test]

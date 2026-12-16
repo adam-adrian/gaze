@@ -4,6 +4,7 @@
 use gstreamer::prelude::*;
 use opencv::core::Mat;
 use opencv::prelude::*;
+use std::io::Write;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
@@ -240,6 +241,7 @@ struct GStreamerCamera {
     _pipewire: Option<PipeWireSession>,
     fps: Mutex<Option<f64>>,
     v4l2_retry: Option<V4l2Retry>,
+    surface_bridge: BridgeGuard,
 }
 
 enum CameraBackend {
@@ -252,6 +254,208 @@ pub struct Camera {
     /// Records why the stream ended and when the pipeline or V4L2 device reported it. Without
     /// this detail, a stopped frame loop could look like an attempt that never detected a face.
     stream_error: Option<String>,
+}
+
+const SURFACE_IR_NODE: &str = "/dev/video42";
+const SURFACE_IR_BRIDGE: &str = "/usr/local/bin/ir_bridge";
+const SURFACE_IR_READY: &str = "/run/surface_ir_bridge_ready";
+const SURFACE_IR_FRAME_SIZE: (u32, u32) = (480, 640);
+const SURFACE_IR_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+const BRIDGE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
+const BRIDGE_EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+const IMGU_RUNTIME_STATUS: &str = "/sys/bus/pci/devices/0000:00:05.0/power/runtime_status";
+
+fn is_surface_ir_source(src_element: &str) -> bool {
+    src_element
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("device="))
+        == Some(SURFACE_IR_NODE)
+}
+
+fn bridge_is_running() -> bool {
+    let bridge = std::path::Path::new(SURFACE_IR_BRIDGE);
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|pid| pid.chars().all(|c| c.is_ascii_digit()))
+        })
+        .any(|entry| std::fs::read_link(entry.path().join("exe")).is_ok_and(|exe| exe == bridge))
+}
+
+fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
+    // SAFETY: fcntl only reads and updates flags on the descriptor owned by the caller.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: same descriptor, keeping its existing flags and adding O_NONBLOCK.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn stop_bridge(mut proc: std::process::Child) {
+    let pid = proc.id() as libc::pid_t;
+    // SAFETY: this child has not been reaped, so its pid cannot name another process.
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let start = std::time::Instant::now();
+    while start.elapsed() < BRIDGE_EXIT_TIMEOUT {
+        if let Ok(Some(_)) = proc.try_wait() {
+            return;
+        }
+        std::thread::sleep(BRIDGE_POLL_INTERVAL);
+    }
+    let _ = proc.kill();
+    let _ = proc.wait();
+}
+
+/// Stops the bridge after its pipeline, including when opening the camera fails.
+struct BridgeGuard {
+    proc: Option<std::process::Child>,
+    feedback: Option<std::process::ChildStdin>,
+}
+
+impl BridgeGuard {
+    fn borrowed() -> Self {
+        Self {
+            proc: None,
+            feedback: None,
+        }
+    }
+
+    fn for_source(src_element: &str) -> anyhow::Result<Self> {
+        if is_surface_ir_source(src_element) {
+            start_surface_ir_bridge()
+        } else {
+            Ok(Self::borrowed())
+        }
+    }
+
+    fn update_exposure_meter(&mut self, measurement: Option<u8>) {
+        let result = match self.feedback.as_mut() {
+            Some(stdin) => write_exposure_measurement(stdin, measurement),
+            None => return,
+        };
+        if let Err(err) = result {
+            self.feedback = None;
+            warn!("IR bridge exposure feedback failed ({err}); disabling face metering");
+        }
+    }
+}
+
+impl Drop for BridgeGuard {
+    fn drop(&mut self) {
+        self.feedback.take();
+        if let Some(proc) = self.proc.take() {
+            stop_bridge(proc);
+        }
+    }
+}
+
+fn feedback_line(measurement: Option<u8>) -> ([u8; 4], usize) {
+    let mut line = [0u8; 4];
+    let Some(value) = measurement else {
+        line[..3].copy_from_slice(b"-1\n");
+        return (line, 3);
+    };
+    let mut len = 0;
+    if value >= 100 {
+        line[len] = b'0' + value / 100;
+        len += 1;
+    }
+    if value >= 10 {
+        line[len] = b'0' + (value / 10) % 10;
+        len += 1;
+    }
+    line[len] = b'0' + value % 10;
+    len += 1;
+    line[len] = b'\n';
+    (line, len + 1)
+}
+
+fn write_exposure_measurement(
+    writer: &mut impl Write,
+    measurement: Option<u8>,
+) -> std::io::Result<()> {
+    let (line, len) = feedback_line(measurement);
+    let mut written = 0;
+    while written < len {
+        match writer.write(&line[written..len]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "short IR bridge feedback write",
+                ));
+            }
+            Ok(count) => written += count,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// A running bridge belongs to its original capture; do not stop it when borrowing its node.
+fn start_surface_ir_bridge() -> anyhow::Result<BridgeGuard> {
+    let ready = std::path::Path::new(SURFACE_IR_READY);
+    if bridge_is_running() {
+        info!("Surface IR bridge is already streaming; sharing its loopback node");
+        return Ok(BridgeGuard::borrowed());
+    }
+    if std::fs::read_to_string(IMGU_RUNTIME_STATUS).is_ok_and(|state| state.trim() == "active") {
+        anyhow::bail!("Camera is currently in use by another application");
+    }
+    let _ = std::fs::remove_file(ready);
+    info!("Starting the on-demand Surface IR bridge");
+    let mut child = std::process::Command::new(SURFACE_IR_BRIDGE)
+        .arg("--exposure-feedback")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            anyhow::anyhow!("Cannot start the IR camera bridge {SURFACE_IR_BRIDGE}: {err}")
+        })?;
+    let feedback = child
+        .stdin
+        .take()
+        .and_then(|stdin| match set_nonblocking(stdin.as_raw_fd()) {
+            Ok(()) => Some(stdin),
+            Err(err) => {
+                warn!(
+                    "Cannot make IR bridge feedback nonblocking ({err}); disabling face metering"
+                );
+                None
+            }
+        });
+    let mut guard = BridgeGuard {
+        proc: Some(child),
+        feedback,
+    };
+    let start = std::time::Instant::now();
+    while start.elapsed() < SURFACE_IR_READY_TIMEOUT {
+        if ready.exists() {
+            return Ok(guard);
+        }
+        let exited = guard
+            .proc
+            .as_mut()
+            .and_then(|proc| proc.try_wait().ok().flatten());
+        if let Some(status) = exited {
+            guard.proc = None;
+            anyhow::bail!("The IR camera bridge failed before streaming ({status})");
+        }
+        std::thread::sleep(BRIDGE_POLL_INTERVAL);
+    }
+    drop(guard);
+    let _ = std::fs::remove_file(ready);
+    anyhow::bail!("Timeout waiting for the IR camera's first frame");
 }
 
 fn stop_pipeline(pipeline: &gstreamer::Pipeline) {
@@ -477,6 +681,10 @@ impl Camera {
             resolve_privileged_node(camera_source, false, opt_in.enabled).ok_or_else(|| {
                 anyhow::anyhow!("cannot resolve privileged IR node for {camera_source:?}")
             })?;
+        anyhow::ensure!(
+            node != SURFACE_IR_NODE,
+            "Surface IR bridge requires on-demand GStreamer capture, not V4L2 prewarm"
+        );
         check_trusted_node(&node, bridge, opt_in)?;
         anyhow::ensure!(
             !node_requires_forced_ir_yuy2(&node, false),
@@ -591,13 +799,22 @@ impl Camera {
             };
             return Self::open_libcamera_fallback(camera_source, want_color, None, err);
         };
+        // The bridge publishes the provenance marker that the trust check requires.
+        // Keep ownership through negotiation, but leave all trust checks in place.
+        let surface_ir = !want_color && node == SURFACE_IR_NODE;
+        let mut surface_bridge = if surface_ir {
+            Some(start_surface_ir_bridge()?)
+        } else {
+            None
+        };
         if let Err(err) = check_trusted_node(&node, bridge, opt_in) {
             // libcamera only enumerates media-controller devices, so it can reach a real MIPI
             // sensor (IPU6 behind v4l2-relayd) but never a loopback node.
             return Self::open_libcamera_fallback(camera_source, want_color, None, err);
         }
         let force_ir_yuy2 = node_requires_forced_ir_yuy2(&node, want_color);
-        if !want_color && !force_ir_yuy2 {
+        // The Surface bridge emits portrait YUY2, not the direct backend's GREY format.
+        if !want_color && !force_ir_yuy2 && !surface_ir {
             match retry_while_busy(&node, PRIVILEGED_BUSY_RETRY_DELAY, || {
                 v4l2::V4l2IrCamera::open(&node, frame_size)
             }) {
@@ -632,7 +849,18 @@ impl Camera {
         let src_element = format!("v4l2src device={node}");
         Self::open_with_frame_size_fallback(camera_source, frame_size, |size| {
             retry_while_busy(&node, PRIVILEGED_BUSY_RETRY_DELAY, || {
-                Self::open_source_element(&src_element, camera_source, force_ir_yuy2, None, size)
+                let guard = match surface_bridge.take() {
+                    Some(guard) => guard,
+                    None => BridgeGuard::for_source(&src_element)?,
+                };
+                Self::open_source_element_with_bridge(
+                    &src_element,
+                    camera_source,
+                    force_ir_yuy2,
+                    None,
+                    size,
+                    guard,
+                )
             })
         })
         .or_else(|err| Self::open_libcamera_fallback(camera_source, want_color, Some(&node), err))
@@ -839,6 +1067,24 @@ impl Camera {
         pipewire: Option<PipeWireSession>,
         frame_size: Option<(u32, u32)>,
     ) -> anyhow::Result<Self> {
+        Self::open_source_element_with_bridge(
+            src_element,
+            camera_source,
+            force_ir_yuy2,
+            pipewire,
+            frame_size,
+            BridgeGuard::for_source(src_element)?,
+        )
+    }
+
+    fn open_source_element_with_bridge(
+        src_element: &str,
+        camera_source: &str,
+        force_ir_yuy2: bool,
+        pipewire: Option<PipeWireSession>,
+        frame_size: Option<(u32, u32)>,
+        surface_bridge: BridgeGuard,
+    ) -> anyhow::Result<Self> {
         gstreamer::init()?;
         let pipeline_str = camera_pipeline(src_element, force_ir_yuy2, frame_size);
         info!("Attempting to open GStreamer camera: {}", pipeline_str);
@@ -877,6 +1123,7 @@ impl Camera {
                 _pipewire: pipewire,
                 fps: Mutex::new(None),
                 v4l2_retry: None,
+                surface_bridge,
             }),
             stream_error: None,
         })
@@ -894,6 +1141,12 @@ impl Camera {
 
     pub fn take_stream_error(&mut self) -> Option<String> {
         self.stream_error.take()
+    }
+
+    pub fn update_exposure_meter(&mut self, measurement: Option<u8>) {
+        if let CameraBackend::GStreamer(gst) = &mut self.backend {
+            gst.surface_bridge.update_exposure_meter(measurement);
+        }
     }
 
     pub fn fall_back_to_v4l2(&mut self) -> Option<String> {
@@ -1146,7 +1399,12 @@ fn camera_pipeline(
     force_ir_yuy2: bool,
     frame_size: Option<(u32, u32)>,
 ) -> String {
-    if force_ir_yuy2 {
+    if is_surface_ir_source(src_element) {
+        let (width, height) = frame_size.unwrap_or(SURFACE_IR_FRAME_SIZE);
+        format!(
+            "{src_element} ! video/x-raw,format=YUY2,width={width},height={height},pixel-aspect-ratio=1/1 ! videoconvert ! videoscale ! appsink name=gaze_sink"
+        )
+    } else if force_ir_yuy2 {
         // Dell/Realtek single-node RGB/IR modules silently stay in RGB mode unless the
         // stream is negotiated as uncompressed YUY2 at this exact resolution.
         let (width, height) = frame_size.unwrap_or((REALTEK_IR_YUY2_WIDTH, REALTEK_IR_YUY2_HEIGHT));
@@ -1497,6 +1755,66 @@ mod tests {
 
         let rgb_pipeline = camera_pipeline("v4l2src device=/dev/video0", false, None);
         assert!(rgb_pipeline.contains("image/jpeg"));
+    }
+
+    #[test]
+    fn surface_ir_pipeline_pins_the_bridge_geometry_even_without_a_configured_size() {
+        let pipeline = camera_pipeline("v4l2src device=/dev/video42", false, None);
+        assert!(pipeline.contains("video/x-raw,format=YUY2,width=480,height=640"));
+        assert!(!pipeline.contains("image/jpeg"));
+
+        let configured = camera_pipeline("v4l2src device=/dev/video42", false, Some((320, 240)));
+        assert!(configured.contains("width=320,height=240"));
+    }
+
+    #[test]
+    fn bridge_feedback_lines_use_decimal_or_the_absent_marker() {
+        let line = |measurement: Option<u8>| {
+            let (bytes, len) = feedback_line(measurement);
+            String::from_utf8(bytes[..len].to_vec()).unwrap()
+        };
+        assert_eq!(line(None), "-1\n");
+        assert_eq!(line(Some(0)), "0\n");
+        assert_eq!(line(Some(9)), "9\n");
+        assert_eq!(line(Some(10)), "10\n");
+        assert_eq!(line(Some(99)), "99\n");
+        assert_eq!(line(Some(100)), "100\n");
+        assert_eq!(line(Some(255)), "255\n");
+    }
+
+    #[test]
+    fn failed_bridge_feedback_writes_are_reported() {
+        struct Failing;
+        impl Write for Failing {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "closed",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(write_exposure_measurement(&mut Failing, Some(128)).is_err());
+    }
+
+    #[test]
+    fn bridge_feedback_descriptors_are_nonblocking() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        set_nonblocking(stream.as_raw_fd()).unwrap();
+        // SAFETY: reading flags from the live descriptor owned by `stream`.
+        let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_ne!(flags & libc::O_NONBLOCK, 0);
+    }
+
+    #[test]
+    fn the_surface_ir_node_is_recognized_by_its_device_property_only() {
+        assert!(is_surface_ir_source("v4l2src device=/dev/video42"));
+        assert!(!is_surface_ir_source("v4l2src device=/dev/video4"));
+        assert!(!is_surface_ir_source("v4l2src device=/dev/video142"));
+        assert!(!is_surface_ir_source("videotestsrc name=/dev/video42"));
     }
 
     #[test]

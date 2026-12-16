@@ -761,16 +761,18 @@ impl AuthDaemon {
                                 let frame = checker.orient(frame);
                                 preview.offer(&frame);
 
-                                let (status, result_opt) = {
+                                let outcome = {
                                     let mut recognizer = recognizer_ir_arc.blocking_lock();
-                                    match process_frame_sync(&mut checker, &mut recognizer, &frame, false) {
-                                        Ok(res) => res,
-                                        Err(error) => {
-                                            let message = format!("IR inference failed: {error:#}");
-                                            error!("{message}");
-                                            let _ = tx.blocking_send(EnrollMsg::Error(message));
-                                            return;
-                                        }
+                                    process_frame_sync(&mut checker, &mut recognizer, &frame, false)
+                                };
+                                cam.update_exposure_meter(checker.ir_face_luma());
+                                let (status, result_opt) = match outcome {
+                                    Ok(res) => res,
+                                    Err(error) => {
+                                        let message = format!("IR inference failed: {error:#}");
+                                        error!("{message}");
+                                        let _ = tx.blocking_send(EnrollMsg::Error(message));
+                                        return;
                                     }
                                 };
 
@@ -852,16 +854,18 @@ impl AuthDaemon {
 
                         let prompt = prompts[current_step];
 
-                        let (status, result_opt) = {
+                        let outcome = {
                             let mut recognizer = recognizer_ir_arc.blocking_lock();
-                            match process_frame_sync(&mut checker, &mut recognizer, &frame, false) {
-                                Ok(res) => res,
-                                Err(error) => {
-                                    let message = format!("IR inference failed: {error:#}");
-                                    error!("{message}");
-                                    let _ = tx.blocking_send(EnrollMsg::Error(message));
-                                    return;
-                                }
+                            process_frame_sync(&mut checker, &mut recognizer, &frame, false)
+                        };
+                        cam.update_exposure_meter(checker.ir_face_luma());
+                        let (status, result_opt) = match outcome {
+                            Ok(res) => res,
+                            Err(error) => {
+                                let message = format!("IR inference failed: {error:#}");
+                                error!("{message}");
+                                let _ = tx.blocking_send(EnrollMsg::Error(message));
+                                return;
                             }
                         };
 

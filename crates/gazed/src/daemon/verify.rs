@@ -1267,16 +1267,18 @@ impl AuthDaemon {
                             };
 
                             let frame = checker.orient(frame);
-                            let (status, embed_opt) = {
+                            let outcome = {
                                 let mut recognizer = recognizer_ir_arc.blocking_lock();
-                                match process_frame_sync(&mut checker, &mut recognizer, &frame, ir_model || duress_enabled || require_attention) {
-                                    Ok(res) => res,
-                                    Err(error) => {
-                                        let message = format!("IR inference failed: {error:#}");
-                                        error!("{message}");
-                                        let _ = tx.blocking_send(VerifyMsg::Error(message));
-                                        return;
-                                    }
+                                process_frame_sync(&mut checker, &mut recognizer, &frame, ir_model || duress_enabled || require_attention)
+                            };
+                            cam.update_exposure_meter(checker.ir_face_luma());
+                            let (status, embed_opt) = match outcome {
+                                Ok(res) => res,
+                                Err(error) => {
+                                    let message = format!("IR inference failed: {error:#}");
+                                    error!("{message}");
+                                    let _ = tx.blocking_send(VerifyMsg::Error(message));
+                                    return;
                                 }
                             };
                             if checker.take_rotation_changed() {
