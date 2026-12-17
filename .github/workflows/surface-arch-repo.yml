@@ -167,9 +167,11 @@ jobs:
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/dist/arch-packages"
+          pkgs=()
           for name in gaze-sp5 gaze-sp5-gui gaze-sp5-gnome-extension; do
             pkg="$name-$SP5_PKGVER-1-x86_64.pkg.tar.zst"
             test -f "$pkg"
+            pkgs+=("$pkg")
             meta=$(tar -xOf "$pkg" .PKGINFO)
             echo "--- $pkg ---"
             grep -E '^(pkgname|pkgver|provides|conflict|replaces|depend) =' <<<"$meta"
@@ -180,12 +182,12 @@ jobs:
           done
 
           mkdir -p "$GITHUB_WORKSPACE/dist/arch-repo"
-          cp ./*.pkg.tar.zst "$GITHUB_WORKSPACE/dist/arch-repo/"
+          cp "${pkgs[@]}" "$GITHUB_WORKSPACE/dist/arch-repo/"
           cd "$GITHUB_WORKSPACE/dist/arch-repo"
-          repo-add gaze-sp5.db.tar.gz ./*.pkg.tar.zst
+          repo-add gaze-sp5.db.tar.gz "${pkgs[@]}"
           cp --remove-destination gaze-sp5.db.tar.gz gaze-sp5.db
           cp --remove-destination gaze-sp5.files.tar.gz gaze-sp5.files
-          sha256sum ./*.pkg.tar.zst | sed 's#  \./#  #' > SHA256SUMS
+          sha256sum "${pkgs[@]}" > SHA256SUMS
           test "$(tar -tzf gaze-sp5.db.tar.gz | grep -c '/desc$')" -eq 3
 
       - name: Publish GitHub Release with pacman repository

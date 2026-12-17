@@ -16,6 +16,7 @@ arch=('x86_64')
 url="https://github.com/GunduLabs/gaze"
 license=('GPL-3.0-or-later')
 makedepends=('gettext')
+options=('!debug' '!lto')
 
 _repo_dir="$(realpath "$startdir/../..")"
 _target="$_repo_dir/target/release"
