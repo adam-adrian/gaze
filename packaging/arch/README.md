@@ -11,7 +11,7 @@ This directory builds the `gaze-sp5` package set for the Surface Pro 5 patched b
 | `gaze-sp5-gui` | `gaze-gui-bin` | `gaze-gui` | `gaze-gui`, `gaze-gui-bin` |
 | `gaze-sp5-gnome-extension` | `gaze-gnome-extension-bin` | `gaze-gnome-extension` | `gaze-gnome-extension`, `gaze-gnome-extension-bin` |
 
-The packages link OpenCV statically from the pinned build in `scripts/build-opencv.sh`, so they do not depend on a specific system OpenCV soname. Binaries are compiled for `x86-64-v3` (Haswell and newer, including the Surface Pro 5 Kaby Lake) with thin LTO, one codegen unit, and the `lld` linker.
+The packages link OpenCV statically from the pinned build in `scripts/build-opencv.sh`, so they do not depend on a specific system OpenCV soname. Binaries are compiled for `skylake` (Kaby Lake / Surface Pro 5, AVX2 without AVX-512) with thin LTO, one codegen unit, and the `lld` linker.
 
 ## Install from the GitHub Release repository
 

@@ -133,9 +133,9 @@ jobs:
             CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
             CARGO_PROFILE_RELEASE_OPT_LEVEL=3 \
             CARGO_PROFILE_RELEASE_STRIP=symbols \
-            RUSTFLAGS="-C target-cpu=x86-64-v3 -C linker=clang -C link-arg=-fuse-ld=lld" \
-            CFLAGS="-O3 -march=x86-64-v3 -pipe" \
-            CXXFLAGS="-O3 -march=x86-64-v3 -pipe" \
+            RUSTFLAGS="-C target-cpu=skylake -C linker=clang -C link-arg=-fuse-ld=lld" \
+            CFLAGS="-O3 -march=skylake -pipe" \
+            CXXFLAGS="-O3 -march=skylake -pipe" \
             LDFLAGS="-Wl,-O1,--sort-common,--as-needed,-z,relro,-z,now" \
             bash -euo pipefail -c 'cd "$WORKSPACE" && just build-rust'
 
@@ -216,7 +216,7 @@ jobs:
 
             The package names are `gaze-sp5`, `gaze-sp5-gui`, and `gaze-sp5-gnome-extension`; they provide and replace the `gaze-bin`, `gaze-gui-bin`, and `gaze-gnome-extension-bin` packages.
 
-            Packages are built with static OpenCV and x86-64-v3 code generation (Haswell and newer, including the Surface Pro 5 Kaby Lake).
+            Packages are built with static OpenCV and `skylake` code generation (Kaby Lake / Surface Pro 5, AVX2 without AVX-512), with thin LTO and the `lld` linker.
             Verify downloads with the attached `SHA256SUMS`.
           files: |
             dist/arch-repo/gaze-sp5.db

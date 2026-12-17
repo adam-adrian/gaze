@@ -10,7 +10,7 @@
 
 pkgbase=gaze-sp5
 pkgname=('gaze-sp5' 'gaze-sp5-gui' 'gaze-sp5-gnome-extension')
-pkgver="${SP5_PKGVER:-0.6.2.sp5.1}"
+pkgver="${SP5_PKGVER:-0.6.2.sp5.2}"
 pkgrel=1
 arch=('x86_64')
 url="https://github.com/GunduLabs/gaze"
