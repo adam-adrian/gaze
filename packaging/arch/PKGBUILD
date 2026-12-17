@@ -1,0 +1,133 @@
+# SPDX-FileCopyrightText: 2026 Gundu Labs
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Surface Pro 5 fork packaging. Expects prebuilt artifacts in the repository
+# root from:
+#   GAZE_OPENCV=static just build-rust
+#
+# The GitHub workflow builds the workspace once, then runs makepkg in this
+# directory to produce all three packages from target/release and dist/.
+
+pkgbase=gaze-sp5
+pkgname=('gaze-sp5' 'gaze-sp5-gui' 'gaze-sp5-gnome-extension')
+pkgver="${SP5_PKGVER:-0.6.2.sp5.1}"
+pkgrel=1
+arch=('x86_64')
+url="https://github.com/GunduLabs/gaze"
+license=('GPL-3.0-or-later')
+makedepends=('gettext')
+
+_repo_dir="$(realpath "$startdir/../..")"
+_target="$_repo_dir/target/release"
+_opencv_licenses="$_repo_dir/dist/opencv"
+
+build() {
+    : # binaries are built by just build-rust before makepkg runs
+}
+
+package_gaze-sp5() {
+    pkgdesc="Daemon, CLI, and PAM integration for Gaze (Surface Pro 5 patched)"
+    depends=(
+        'gst-plugin-pipewire'
+        'gst-plugins-base'
+        'gst-plugins-good'
+        'pam'
+        'tpm2-tss'
+        'zlib'
+    )
+    provides=("gaze=$pkgver")
+    conflicts=('gaze' 'gaze-bin')
+    replaces=('gaze-bin')
+    backup=(
+        'etc/dbus-1/system.d/com.gundulabs.Gaze.conf'
+        'etc/gaze/config.toml'
+    )
+    install='gaze-sp5.install'
+
+    install -Dm755 "$_target/gaze" "$pkgdir/usr/bin/gaze"
+    install -Dm755 "$_target/gazed" "$pkgdir/usr/bin/gazed"
+
+    install -Dm644 "$_target/libonnxruntime.so" "$pkgdir/usr/lib/gaze/libonnxruntime.so"
+    install -Dm644 "$_target/onnxruntime-LICENSE" \
+        "$pkgdir/usr/share/licenses/gaze-sp5/onnxruntime/LICENSE"
+    install -Dm644 "$_target/onnxruntime-NOTICES" \
+        "$pkgdir/usr/share/licenses/gaze-sp5/onnxruntime/ThirdPartyNotices.txt"
+
+    install -Dm644 "$_opencv_licenses/LICENSE" \
+        "$pkgdir/usr/share/licenses/gaze-sp5/opencv/LICENSE"
+    install -Dm644 "$_opencv_licenses/SoftFloat-COPYING.txt" \
+        "$pkgdir/usr/share/licenses/gaze-sp5/opencv/SoftFloat-COPYING.txt"
+
+    install -Dm755 "$_target/libpam_gaze.so" "$pkgdir/usr/lib/security/pam_gaze.so"
+    ln -s pam_gaze.so "$pkgdir/usr/lib/security/pam_gaze_grosshack.so"
+
+    install -Dm644 "$_repo_dir/packaging/config/gazed.service" \
+        "$pkgdir/usr/lib/systemd/system/gazed.service"
+    install -Dm644 "$_repo_dir/packaging/config/com.gundulabs.Gaze.conf" \
+        "$pkgdir/etc/dbus-1/system.d/com.gundulabs.Gaze.conf"
+    install -Dm644 "$_repo_dir/packaging/config/com.gundulabs.gaze.policy" \
+        "$pkgdir/usr/share/polkit-1/actions/com.gundulabs.gaze.policy"
+    install -Dm644 "$_repo_dir/packaging/config/config.toml" \
+        "$pkgdir/etc/gaze/config.toml"
+}
+
+package_gaze-sp5-gui() {
+    pkgdesc="GTK4/Adwaita GUI for Gaze (Surface Pro 5 patched)"
+    depends=(
+        'gst-plugin-pipewire'
+        'gst-plugins-base'
+        'gst-plugins-good'
+        'gtk4'
+        'libadwaita'
+        'zlib'
+    )
+    provides=("gaze-gui=$pkgver")
+    conflicts=('gaze-gui' 'gaze-gui-bin')
+    replaces=('gaze-gui-bin')
+
+    install -Dm755 "$_target/gaze-gui" "$pkgdir/usr/bin/gaze-gui"
+    install -Dm644 "$_repo_dir/packaging/gui/com.gundulabs.Gaze.desktop" \
+        "$pkgdir/usr/share/applications/com.gundulabs.Gaze.desktop"
+    install -Dm644 "$_repo_dir/packaging/gui/com.gundulabs.Gaze.svg" \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/com.gundulabs.Gaze.svg"
+    install -Dm644 "$_repo_dir/packaging/gui/com.gundulabs.Gaze.metainfo.xml" \
+        "$pkgdir/usr/share/metainfo/com.gundulabs.Gaze.metainfo.xml"
+
+    install -Dm644 "$_opencv_licenses/LICENSE" \
+        "$pkgdir/usr/share/licenses/gaze-sp5-gui/opencv/LICENSE"
+    install -Dm644 "$_opencv_licenses/SoftFloat-COPYING.txt" \
+        "$pkgdir/usr/share/licenses/gaze-sp5-gui/opencv/SoftFloat-COPYING.txt"
+}
+
+package_gaze-sp5-gnome-extension() {
+    pkgdesc="GNOME Shell extension for Gaze (Surface Pro 5 patched)"
+    depends=('gnome-shell')
+    provides=("gaze-gnome-extension=$pkgver")
+    conflicts=('gaze-gnome-extension' 'gaze-gnome-extension-bin')
+    replaces=('gaze-gnome-extension-bin')
+    backup=(
+        'etc/dconf/db/gdm.d/00-gaze-defaults'
+        'etc/pam.d/gdm-face'
+    )
+    install='gaze-sp5-gnome-extension.install'
+
+    local _ext_dst="$pkgdir/usr/share/gnome-shell/extensions/gaze@gundulabs.com"
+    install -Dm644 "$_repo_dir/integrations/gnome-shell/metadata.json" "$_ext_dst/metadata.json"
+    install -Dm644 "$_repo_dir/integrations/gnome-shell/extension.js" "$_ext_dst/extension.js"
+    install -Dm644 "$_repo_dir/integrations/gnome-shell/prefs.js" "$_ext_dst/prefs.js"
+    for catalog in "$_repo_dir"/integrations/gnome-shell/po/*.po; do
+        local language=${catalog##*/}
+        language=${language%.po}
+        install -dm755 "$_ext_dst/locale/$language/LC_MESSAGES"
+        msgfmt "$catalog" -o "$_ext_dst/locale/$language/LC_MESSAGES/gaze@gundulabs.com.mo"
+    done
+
+    install -Dm644 "$_repo_dir/packaging/config/org.gnome.shell.extensions.gaze.gschema.xml" \
+        "$pkgdir/usr/share/glib-2.0/schemas/org.gnome.shell.extensions.gaze.gschema.xml"
+    install -Dm644 "$_repo_dir/packaging/gdm/00-gaze-defaults" \
+        "$pkgdir/etc/dconf/db/gdm.d/00-gaze-defaults"
+    install -Dm644 "$_repo_dir/packaging/gdm/profile" \
+        "$pkgdir/usr/share/gaze/dconf-profile-gdm"
+    install -Dm644 "$_repo_dir/packaging/pam/gdm-face.arch" \
+        "$pkgdir/etc/pam.d/gdm-face"
+}

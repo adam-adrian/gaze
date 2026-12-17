@@ -1,0 +1,225 @@
+# SPDX-FileCopyrightText: 2026 Gundu Labs
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+name: Surface Arch repository
+
+on:
+  push:
+    tags:
+      - "v*.sp5.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Arch package version (e.g. 0.6.2.sp5.1)"
+        required: true
+        type: string
+      tag:
+        description: "GitHub Release tag (e.g. v0.6.2.sp5.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: surface-arch-repo-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GAZE_OPENCV: static
+  AWS_LC_SYS_USE_SYSTEM: "0"
+  ORT_VERSION: 1.32.0
+  ORT_CACHE_DIR: /home/builder/.ort-cache
+  OPENCV_CACHE_DIR: /home/builder/.opencv-cache
+  CARGO_HOME: /home/builder/.cargo
+
+jobs:
+  build-and-release:
+    name: Build and publish gaze-sp5 packages
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Resolve package version and release tag
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            version="$INPUT_VERSION"
+            tag="$INPUT_TAG"
+          else
+            tag="$GITHUB_REF_NAME"
+            version="${tag#v}"
+          fi
+          [[ "$version" =~ ^[0-9A-Za-z._+]+$ ]] || { echo "invalid package version: $version" >&2; exit 1; }
+          [[ "$tag" == v* ]] || { echo "invalid release tag: $tag" >&2; exit 1; }
+          {
+            echo "SP5_PKGVER=$version"
+            echo "RELEASE_TAG=$tag"
+          } >> "$GITHUB_ENV"
+          echo "Building Gaze SP5 $version for release $tag"
+
+      - name: Install Arch build dependencies
+        run: |
+          set -euo pipefail
+          pacman -Sy --noconfirm --needed archlinux-keyring
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm --needed \
+            base-devel \
+            git \
+            just \
+            rust \
+            clang \
+            lld \
+            llvm \
+            cmake \
+            zlib \
+            openssl \
+            v4l-utils \
+            pam \
+            tpm2-tss \
+            gtk4 \
+            libadwaita \
+            gstreamer \
+            gst-plugins-base \
+            gst-plugins-good \
+            gst-plugin-pipewire \
+            gettext \
+            unzip \
+            curl \
+            ca-certificates
+
+      - name: Prepare builder account
+        run: |
+          set -euo pipefail
+          useradd --create-home --shell /bin/bash builder
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+
+      - name: Restore build caches
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            /home/builder/.ort-cache
+            /home/builder/.opencv-cache
+            /home/builder/.cargo/registry
+            /home/builder/.cargo/git
+          key: sp5-arch-${{ hashFiles('Cargo.lock', 'scripts/fetch-ort.sh', 'scripts/build-opencv.sh') }}
+
+      - name: Fix cache ownership
+        run: chown -R builder:builder /home/builder "$GITHUB_WORKSPACE"
+
+      - name: Build Gaze with static OpenCV and thin LTO
+        run: |
+          set -euo pipefail
+          runuser -u builder -- env \
+            PATH=/usr/bin:/bin \
+            HOME=/home/builder \
+            WORKSPACE="$GITHUB_WORKSPACE" \
+            GAZE_OPENCV=static \
+            AWS_LC_SYS_USE_SYSTEM=0 \
+            ORT_VERSION="$ORT_VERSION" \
+            ORT_CACHE_DIR="$ORT_CACHE_DIR" \
+            OPENCV_CACHE_DIR="$OPENCV_CACHE_DIR" \
+            CARGO_HOME="$CARGO_HOME" \
+            CARGO_PROFILE_RELEASE_LTO=thin \
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+            CARGO_PROFILE_RELEASE_OPT_LEVEL=3 \
+            CARGO_PROFILE_RELEASE_STRIP=symbols \
+            RUSTFLAGS="-C target-cpu=x86-64-v3 -C linker=clang -C link-arg=-fuse-ld=lld" \
+            CFLAGS="-O3 -march=x86-64-v3 -pipe" \
+            CXXFLAGS="-O3 -march=x86-64-v3 -pipe" \
+            LDFLAGS="-Wl,-O1,--sort-common,--as-needed,-z,relro,-z,now" \
+            bash -euo pipefail -c 'cd "$WORKSPACE" && just build-rust'
+
+      - name: Verify no dynamic OpenCV link
+        run: |
+          set -euo pipefail
+          if objdump -p target/release/gazed target/release/gaze target/release/gaze-gui |
+              grep 'NEEDED.*libopencv_'; then
+            echo "binaries link a shared OpenCV; refusing to package" >&2
+            exit 1
+          fi
+          test -s dist/opencv/LICENSE
+          test -s dist/opencv/SoftFloat-COPYING.txt
+
+      - name: Build Arch packages
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/dist/arch-packages"
+          chown -R builder:builder "$GITHUB_WORKSPACE/dist"
+          runuser -u builder -- env \
+            PATH=/usr/bin:/bin \
+            HOME=/home/builder \
+            WORKSPACE="$GITHUB_WORKSPACE" \
+            SP5_PKGVER="$SP5_PKGVER" \
+            PKGDEST="$GITHUB_WORKSPACE/dist/arch-packages" \
+            bash -euo pipefail -c 'cd "$WORKSPACE/packaging/arch" && makepkg --nodeps --noconfirm --force'
+
+      - name: Verify packages and create pacman repository
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/dist/arch-packages"
+          for name in gaze-sp5 gaze-sp5-gui gaze-sp5-gnome-extension; do
+            pkg="$name-$SP5_PKGVER-1-x86_64.pkg.tar.zst"
+            test -f "$pkg"
+            meta=$(tar -xOf "$pkg" .PKGINFO)
+            echo "--- $pkg ---"
+            grep -E '^(pkgname|pkgver|provides|conflict|replaces|depend) =' <<<"$meta"
+            if grep -q '^depend = opencv' <<<"$meta"; then
+              echo "$pkg unexpectedly depends on shared OpenCV" >&2
+              exit 1
+            fi
+          done
+
+          mkdir -p "$GITHUB_WORKSPACE/dist/arch-repo"
+          cp ./*.pkg.tar.zst "$GITHUB_WORKSPACE/dist/arch-repo/"
+          cd "$GITHUB_WORKSPACE/dist/arch-repo"
+          repo-add gaze-sp5.db.tar.gz ./*.pkg.tar.zst
+          cp --remove-destination gaze-sp5.db.tar.gz gaze-sp5.db
+          cp --remove-destination gaze-sp5.files.tar.gz gaze-sp5.files
+          sha256sum ./*.pkg.tar.zst | sed 's#  \./#  #' > SHA256SUMS
+          test "$(tar -tzf gaze-sp5.db.tar.gz | grep -c '/desc$')" -eq 3
+
+      - name: Publish GitHub Release with pacman repository
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          name: Gaze SP5 ${{ env.SP5_PKGVER }}
+          overwrite_files: true
+          body: |
+            Arch Linux pacman repository for Gaze SP5 ${{ env.SP5_PKGVER }} (Surface Pro 5 patched branch).
+
+            Add the repository to `/etc/pacman.conf`:
+
+            ```ini
+            [gaze-sp5]
+            SigLevel = Optional TrustAll
+            Server = https://github.com/adam-adrian/gaze/releases/latest/download
+            ```
+
+            Then install or replace the old `gaze-*` packages:
+
+            ```sh
+            sudo pacman -Syu
+            ```
+
+            The package names are `gaze-sp5`, `gaze-sp5-gui`, and `gaze-sp5-gnome-extension`; they provide and replace the `gaze-bin`, `gaze-gui-bin`, and `gaze-gnome-extension-bin` packages.
+
+            Packages are built with static OpenCV and x86-64-v3 code generation (Haswell and newer, including the Surface Pro 5 Kaby Lake).
+            Verify downloads with the attached `SHA256SUMS`.
+          files: |
+            dist/arch-repo/gaze-sp5.db
+            dist/arch-repo/gaze-sp5.db.tar.gz
+            dist/arch-repo/gaze-sp5.files
+            dist/arch-repo/gaze-sp5.files.tar.gz
+            dist/arch-repo/*.pkg.tar.zst
+            dist/arch-repo/SHA256SUMS
